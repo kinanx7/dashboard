@@ -84,7 +84,8 @@ let waRetryTimer;
 let waStarting = false;
 let waResetting = false;
 let waRetryDelay = 3000;
-let waVersionCache = { checkedAt: 0, version: undefined };
+let waVersionCache = { checkedAt: 0, version: null, needsRefresh: false };
+let waProtocol = null;
 let waPendingCredsSave = Promise.resolve();
 
 // Helper functions to sanitize/unsanitize Firebase RTDB keys (Firebase disallows . # $ / [ ])
@@ -179,21 +180,31 @@ async function initWhatsAppEngine() {
     waConnectionState = { connected: false, user: null, status: lastError ? 'reconnecting' : 'connecting', lastError };
     try {
         const baileys = await import('@whiskeysockets/baileys');
-        const { makeWASocket, DisconnectReason, Browsers, fetchLatestWaWebVersion } = baileys;
+        const { makeWASocket, DisconnectReason, Browsers, DEFAULT_CONNECTION_CONFIG, fetchLatestWaWebVersion } = baileys;
         const authRef = db.ref('whatsapp_auth_baileys');
         const { state, saveCreds } = await useFirebaseAuthState(authRef, baileys);
         if (waResetting) return;
 
-        const versionTtl = waVersionCache.version ? 15 * 60 * 1000 : 60000;
-        if (Date.now() - waVersionCache.checkedAt >= versionTtl) {
-            const result = await fetchLatestWaWebVersion({ timeout: 6000 });
-            waVersionCache = { checkedAt: Date.now(), version: result.isLatest ? result.version : waVersionCache.version };
+        // Use the version shipped with this release. Query WhatsApp directly if it rejects a version.
+        if (waVersionCache.needsRefresh && Date.now() - waVersionCache.checkedAt >= 60000) {
+            waVersionCache.checkedAt = Date.now();
+            const result = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(6000) });
+            if (result.isLatest) {
+                waVersionCache.version = result.version;
+                waVersionCache.needsRefresh = false;
+            } else {
+                console.warn('[WhatsApp Engine] Web version lookup failed:', result.error?.output?.statusCode ?? result.error?.name ?? 'no revision returned');
+            }
         }
         if (waResetting) return;
 
+        const version = waVersionCache.version || DEFAULT_CONNECTION_CONFIG.version;
+        const source = waVersionCache.version ? 'whatsapp-web' : 'bundled';
+        waProtocol = { version: version.join('.'), source };
+        console.log(`[WhatsApp Engine] Connecting with Web version ${waProtocol.version} (${source})`);
         const socket = makeWASocket({
             auth: state,
-            ...(waVersionCache.version && { version: waVersionCache.version }),
+            version,
             logger: pino({ level: 'silent' }),
             browser: Browsers.macOS('Chrome')
         });
@@ -211,6 +222,7 @@ async function initWhatsAppEngine() {
             if (connection === 'open') {
                 waQrDataUrl = null;
                 waRetryDelay = 3000;
+                waVersionCache.needsRefresh = false;
                 waConnectionState = { connected: true, user: socket.user?.id || null, status: 'connected' };
                 return;
             }
@@ -219,7 +231,7 @@ async function initWhatsAppEngine() {
                 const reason = lastDisconnect?.error?.output?.statusCode;
                 qrRevision++;
                 waQrDataUrl = null;
-                console.warn('[WhatsApp Engine] Connection closed:', reason ?? 'unknown');
+                console.warn(`[WhatsApp Engine] Connection closed: ${reason ?? 'unknown'} on Web version ${version.join('.')} (${source})`);
                 const loggedOut = reason === DisconnectReason.loggedOut;
                 waConnectionState = { connected: false, user: null, status: 'reconnecting', lastError: reason ?? 'closed' };
                 await waPendingCredsSave;
@@ -233,9 +245,7 @@ async function initWhatsAppEngine() {
                 }
                 if (waSocket !== socket) return;
                 waSocket = null;
-                if (reason === 405 && Date.now() - waVersionCache.checkedAt > 60000) {
-                    waVersionCache.checkedAt = 0;
-                }
+                if (reason === 405) waVersionCache.needsRefresh = true;
                 scheduleWhatsAppReconnect(reason === DisconnectReason.restartRequired ? 500 : waRetryDelay);
                 return;
             }
@@ -247,6 +257,7 @@ async function initWhatsAppEngine() {
                     if (waSocket !== socket || revision !== qrRevision || waConnectionState.connected) return;
                     waQrDataUrl = dataUrl;
                     waRetryDelay = 3000;
+                    waVersionCache.needsRefresh = false;
                     waConnectionState = { connected: false, user: null, status: 'qr_ready' };
                 } catch (err) {
                     console.error('[WhatsApp Engine] Failed to generate QR data URL:', err.message);
@@ -269,7 +280,8 @@ app.get('/wa/status', (_req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.json({
         ...waConnectionState,
-        qrAvailable: Boolean(waQrDataUrl)
+        qrAvailable: Boolean(waQrDataUrl),
+        protocol: waProtocol
     });
 });
 
