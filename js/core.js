@@ -1727,6 +1727,7 @@ function selectCompany(companyId) {
         }
     }
 
+    if (currentCompany !== companyId && typeof stopCalculatorCatalog === 'function') stopCalculatorCatalog();
     currentCompany = companyId;
     localStorage.setItem('selected_company', companyId);
 
@@ -2475,6 +2476,8 @@ function handleAuthSubmit() {
 
 function logout() {
     hideUnassignedOverlay();
+    if (typeof stopCalculatorCatalog === 'function') stopCalculatorCatalog(true);
+    if (typeof stopWhatsAppQRRefresh === 'function') stopWhatsAppQRRefresh();
     localStorage.removeItem('selected_company');
     if (typeof currentCustomerSession !== 'undefined' && currentCustomerSession) {
         logoutCustomerSession();
@@ -2637,6 +2640,7 @@ function markLockedTabs() {
         tracking: isAdmin,
         salla: isAdmin || document.body.classList.contains('perm-salla'),
         nfc: isAdmin,
+        calculator: isAdmin,
         'jobs-applied': isAdmin || document.body.classList.contains('perm-jobs-applied')
     };
 
@@ -3424,6 +3428,8 @@ function saveData() {
         ensureArraysExist(appData[currentCompany]);
     }
     const dataToSave = Object.assign({}, appData[currentCompany]);
+    // Catalog items are written individually so an older company snapshot cannot overwrite them.
+    delete dataToSave.calculatorItems;
     // Ensure admins is always an object map, never an array
     if (Array.isArray(dataToSave.admins)) {
         const adminMap = {};
@@ -3944,7 +3950,7 @@ function switchTab(tab) {
         }
     }
 
-    const allTabs = ['ops', 'ranks', 'attendance', 'tasks', 'warehouse', 'drivers', 'finance', 'summary', 'adverts', 'notes', 'activity', 'managing', 'costs', 'reminders', 'market', 'prepare', 'ai-assistant', 'vault', 'messaging', 'learning', 'contracts', 'tracking', 'salla', 'nfc', 'jobs-applied'];
+    const allTabs = ['ops', 'ranks', 'attendance', 'tasks', 'warehouse', 'drivers', 'finance', 'summary', 'adverts', 'notes', 'activity', 'managing', 'costs', 'reminders', 'market', 'prepare', 'ai-assistant', 'vault', 'messaging', 'learning', 'contracts', 'tracking', 'salla', 'nfc', 'jobs-applied', 'calculator'];
 
     allTabs.forEach(t => {
         const btn = document.getElementById(`tab-${t}`);
@@ -3976,9 +3982,12 @@ function switchTab(tab) {
     if (tab === 'vault' && typeof renderVaultNotes === 'function') {
         renderVaultNotes();
     }
-    if (tab === 'messaging' && typeof renderMessagingSection === 'function') {
+    if (tab === 'messaging' && !isLocked && typeof renderMessagingSection === 'function') {
         renderMessagingSection();
+    } else if (typeof stopWhatsAppQRRefresh === 'function') {
+        stopWhatsAppQRRefresh();
     }
+    if ((tab !== 'calculator' || isLocked) && typeof stopCalculatorCatalog === 'function') stopCalculatorCatalog();
     if (tab === 'learning' && typeof renderLearningProgram === 'function') {
         renderLearningProgram();
     }
@@ -4045,6 +4054,7 @@ function switchTab(tab) {
         tracking: { icon: '📍', label: 'Live Radar' },
         salla: { icon: '🛍️', label: 'Salla' },
         nfc: { icon: '💳', label: 'NFC VICard' },
+        calculator: { icon: '🧮', label: 'Calculator' },
         'jobs-applied': { icon: '💼', label: 'Jobs Applied' }
     };
     const meta = tabMeta[tab] || { icon: '⚙️', label: tab };
@@ -4058,7 +4068,7 @@ function switchTab(tab) {
         attendance: 'tab-attendance', reminders: 'tab-reminders', market: 'tab-market', prepare: 'tab-prepare',
         'ai-assistant': 'tab-ai-assistant', vault: 'tab-vault', messaging: 'tab-messaging',
         learning: 'tab-learning', contracts: 'tab-contracts', tracking: 'tab-tracking', salla: 'tab-salla', nfc: 'tab-nfc',
-        'jobs-applied': 'tab-jobs-applied'
+        'jobs-applied': 'tab-jobs-applied', calculator: 'tab-calculator'
     };
     const tabKey = tabI18nKeys[tab];
     const localizedLabel = (tabKey && typeof t === 'function') ? t(tabKey) : meta.label;
@@ -4454,6 +4464,7 @@ function renderAll() {
     else if (currentTab === 'tracking') { if (typeof renderTrackingSection === 'function') renderTrackingSection(); }
     else if (currentTab === 'salla') { if (typeof renderSallaSection === 'function') renderSallaSection(); }
     else if (currentTab === 'nfc') { if (typeof renderNfcSection === 'function') renderNfcSection(); }
+    else if (currentTab === 'calculator' && typeof renderCalculator === 'function') renderCalculator();
     else if (currentTab === 'jobs-applied') {
         const hasAccess = document.body.classList.contains('role-admin') || document.body.classList.contains('perm-jobs-applied');
         if (hasAccess && typeof renderJobsAppliedSection === 'function') renderJobsAppliedSection();

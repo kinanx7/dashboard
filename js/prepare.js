@@ -4033,47 +4033,93 @@ function saveAllMessagingSettings() {
 }
 window.saveAllMessagingSettings = saveAllMessagingSettings;
 
-function refreshWhatsAppQR() {
+let whatsAppQrTimer;
+let whatsAppQrRequest;
+
+function getWhatsAppGatewayUrl() {
+    return (document.getElementById('wa-server-url')?.value.trim() || 'https://burgeroov-notify.onrender.com').replace(/\/+$/, '');
+}
+
+function showWhatsAppQrState(status, qr = null, errorCode = null) {
     const qrImg = document.getElementById('wa-qr-img');
     const statusText = document.getElementById('wa-connection-text');
-    const serverUrlInput = document.getElementById('wa-server-url');
-
-    const baseUrl = (serverUrlInput ? serverUrlInput.value.trim() : '') || 'https://burgeroov-notify.onrender.com';
-    const isAr = (typeof currentAppLang !== 'undefined' && currentAppLang === 'ar');
+    const placeholder = document.getElementById('wa-qr-placeholder');
+    const instructions = document.getElementById('wa-qr-instructions');
+    const message = t(`wa-state-${status}`) + (Number.isInteger(errorCode) ? ` (${errorCode})` : '');
 
     if (qrImg) {
-        qrImg.src = `${baseUrl}/wa/qr?t=${Date.now()}`;
+        if (qr && qrImg.getAttribute('src') !== qr) qrImg.src = qr;
+        if (!qr) qrImg.removeAttribute('src');
+        qrImg.hidden = !qr;
     }
+    if (instructions) instructions.hidden = !qr;
+    if (placeholder) {
+        placeholder.hidden = Boolean(qr);
+        placeholder.textContent = status === 'connected' ? '✓' : '· · ·';
+    }
+    if (statusText) {
+        statusText.textContent = message;
+        statusText.dataset.state = status;
+    }
+}
 
-    // Check status via JSON
-    fetch(`${baseUrl}/wa/status`)
-        .then(res => res.json())
-        .then(data => {
-            if (statusText) {
-                if (data.connected) {
-                    statusText.textContent = isAr ? `🟢 متصل: ${data.user || ''}` : `🟢 Connected: ${data.user || ''}`;
-                    statusText.style.color = '#10b981';
-                } else if (data.qrAvailable) {
-                    statusText.textContent = isAr ? '🟡 رمز QR جاهز للمسح' : '🟡 QR Code Ready to Scan';
-                    statusText.style.color = '#f59e0b';
-                } else {
-                    statusText.textContent = isAr ? '⏳ جاري بدء خادم الواتساب...' : '⏳ Starting WhatsApp Engine...';
-                    statusText.style.color = '#6366f1';
-                }
-            }
-        })
-        .catch(err => {
-            if (statusText) {
-                statusText.textContent = isAr ? '🔴 الخادم قيد التشغيل (أعد المحاولة)' : '🔴 Server Starting (Retry)';
-                statusText.style.color = '#ef4444';
-            }
-        });
+function stopWhatsAppQRRefresh() {
+    clearTimeout(whatsAppQrTimer);
+    whatsAppQrRequest?.abort();
+    whatsAppQrRequest = null;
+}
+
+async function refreshWhatsAppQR(showChecking = true) {
+    stopWhatsAppQRRefresh();
+    const view = document.getElementById('view-messaging');
+    if (!view?.classList.contains('active-view')) return;
+
+    const baseUrl = getWhatsAppGatewayUrl();
+    const companyId = currentCompany;
+    const request = new AbortController();
+    whatsAppQrRequest = request;
+    const timeout = setTimeout(() => request.abort(), 18000);
+    const isCurrent = () => whatsAppQrRequest === request && currentCompany === companyId && view.classList.contains('active-view');
+    const options = { cache: 'no-store', signal: request.signal };
+    let retryAfter = 4000;
+    const qrImg = document.getElementById('wa-qr-img');
+    if (showChecking || qrImg?.dataset.gateway !== baseUrl) showWhatsAppQrState('checking');
+    if (qrImg) qrImg.dataset.gateway = baseUrl;
+
+    try {
+        const response = await fetch(`${baseUrl}/wa/status`, options);
+        if (!response.ok) throw new Error(`Gateway HTTP ${response.status}`);
+        const data = await response.json();
+        if (!isCurrent() || getWhatsAppGatewayUrl() !== baseUrl) return;
+
+        if (data.connected) {
+            showWhatsAppQrState('connected');
+            retryAfter = 15000;
+        } else if (data.qrAvailable) {
+            const qrResponse = await fetch(`${baseUrl}/wa/qr?format=json`, options);
+            const payload = qrResponse.ok ? await qrResponse.json() : {};
+            if (!isCurrent() || getWhatsAppGatewayUrl() !== baseUrl) return;
+            const qr = typeof payload.qr === 'string' && payload.qr.startsWith('data:image/png;base64,') ? payload.qr : null;
+            showWhatsAppQrState(qr ? 'qr-ready' : 'waiting', qr);
+        } else {
+            const states = { disconnected: 'retrying', reconnecting: 'retrying', error: 'error' };
+            showWhatsAppQrState(states[data.status] || 'waiting', null, data.lastError);
+        }
+    } catch (err) {
+        if (isCurrent() && getWhatsAppGatewayUrl() === baseUrl) showWhatsAppQrState('offline');
+        retryAfter = 8000;
+    } finally {
+        clearTimeout(timeout);
+        if (isCurrent()) {
+            whatsAppQrRequest = null;
+            whatsAppQrTimer = setTimeout(() => refreshWhatsAppQR(false), retryAfter);
+        }
+    }
 }
 window.refreshWhatsAppQR = refreshWhatsAppQR;
 
 function logoutWhatsAppSession() {
-    const serverUrlInput = document.getElementById('wa-server-url');
-    const baseUrl = (serverUrlInput ? serverUrlInput.value.trim() : '') || 'https://burgeroov-notify.onrender.com';
+    const baseUrl = getWhatsAppGatewayUrl();
     const isAr = (typeof currentAppLang !== 'undefined' && currentAppLang === 'ar');
 
     if (!confirm(isAr 
@@ -4081,12 +4127,14 @@ function logoutWhatsAppSession() {
         : 'Are you sure you want to disconnect current WhatsApp number to switch to a new phone?')) return;
 
     fetch(`${baseUrl}/wa/logout`, { method: 'POST' })
-        .then(res => res.json())
-        .then(data => {
+        .then(async res => {
+            const data = await res.json();
+            if (!res.ok || !data.success) throw new Error(data.error || `HTTP ${res.status}`);
+            document.getElementById('wa-pair-code-display')?.style.setProperty('display', 'none');
+            refreshWhatsAppQR();
             alert(isAr 
                 ? '🚪 تم تسجيل الخروج بنجاح! يتم الآن توليد كود QR جديد لربط رقم الهاتف الجديد.' 
                 : '🚪 Logged out successfully! Generating a new QR code to pair your new phone.');
-            setTimeout(() => refreshWhatsAppQR(), 2000);
         })
         .catch(err => {
             alert(isAr ? '❌ تعذر تسجيل الخروج: ' + err.message : '❌ Logout failed: ' + err.message);
@@ -4096,12 +4144,11 @@ window.logoutWhatsAppSession = logoutWhatsAppSession;
 
 function getWhatsAppPairingCode() {
     const phoneInput = document.getElementById('wa-pair-phone');
-    const serverUrlInput = document.getElementById('wa-server-url');
     const codeDisplay = document.getElementById('wa-pair-code-display');
     const codeText = document.getElementById('wa-pair-code-text');
 
     const phone = phoneInput ? phoneInput.value.trim() : '';
-    const baseUrl = (serverUrlInput ? serverUrlInput.value.trim() : '') || 'https://burgeroov-notify.onrender.com';
+    const baseUrl = getWhatsAppGatewayUrl();
     const isAr = (typeof currentAppLang !== 'undefined' && currentAppLang === 'ar');
 
     if (!phone || phone.length < 8) {

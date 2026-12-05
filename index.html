@@ -93,7 +93,7 @@
     <!-- QR Code Generator Library -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 
-    <link rel="stylesheet" href="style.css?v=353">
+    <link rel="stylesheet" href="style.css?v=354">
 </head>
 
 <body class="theme-burgeroov">
@@ -679,6 +679,8 @@
                     <button id="tab-jobs-applied" class="dept-tab" onclick="switchTab('jobs-applied')"
                         data-i18n="tab-jobs-applied">💼
                         Jobs Applied</button>
+                    <button id="tab-calculator" class="dept-tab tab-locked" onclick="switchTab('calculator')"
+                        data-i18n="tab-calculator">🧮 Calculator</button>
                 </div>
                 <button type="button" class="btn-outline" id="tab-reorder-btn" onclick="toggleTabReorderMode()"
                     style="padding: 8px 16px; border-radius: 100px; font-weight: 700; font-size: 0.85rem;"
@@ -4568,7 +4570,7 @@
                             <!-- Gateway Credentials / Server URL Input -->
                             <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:14px;">
                                 <label style="font-size:0.75rem; font-weight:800; color:var(--text-muted);">Render Server Gateway URL:</label>
-                                <input type="text" id="wa-server-url" value="https://burgeroov-notify.onrender.com" placeholder="https://burgeroov-notify.onrender.com" style="width:100%; padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--card-bg); color:var(--text-main); font-size:0.82rem; font-weight:700;">
+                                <input type="text" id="wa-server-url" value="https://burgeroov-notify.onrender.com" placeholder="https://burgeroov-notify.onrender.com" onchange="refreshWhatsAppQR()" style="width:100%; padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--card-bg); color:var(--text-main); font-size:0.82rem; font-weight:700;">
                             </div>
 
                             <!-- 8-DIGIT PHONE PAIRING CODE BOX -->
@@ -4591,8 +4593,9 @@
                             <!-- QR Code Box Container -->
                             <div style="text-align: center; background: var(--card-bg); padding: 14px; border-radius: 14px; border: 2px dashed #10b981; margin-bottom: 14px; position: relative;">
                                 <div id="wa-qr-container" style="display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 140px;">
-                                    <img id="wa-qr-img" src="https://burgeroov-notify.onrender.com/wa/qr" alt="WhatsApp QR Code" style="width: 140px; height: 140px; border-radius: 10px; box-shadow: var(--shadow-sm); border: 1px solid var(--border-color);" onerror="this.src='https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=MVC_RENDER_GATEWAY_OFFLINE';">
-                                    <div style="font-size: 0.72rem; color: var(--text-muted); margin-top: 8px; font-weight: 700;">
+                                    <span id="wa-qr-placeholder" aria-hidden="true">· · ·</span>
+                                    <img id="wa-qr-img" hidden alt="WhatsApp QR Code" width="200" height="200">
+                                    <div id="wa-qr-instructions" hidden data-i18n="wa-qr-instructions" style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px; font-weight: 700;">
                                         Scan Live QR Code with WhatsApp Business
                                     </div>
                                 </div>
@@ -4601,8 +4604,8 @@
 
                         <div>
                             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; font-size:0.85rem; font-weight:700; background:var(--card-bg); padding:10px 14px; border-radius:10px; border:1px solid var(--border-color);">
-                                <span>Gateway Status:</span>
-                                <span id="wa-connection-text" style="color:#10b981; font-weight:900;">🟢 Active & Linked</span>
+                                <span data-i18n="wa-gateway-status">Gateway status</span>
+                                <span id="wa-connection-text" role="status" style="font-weight:900;">Checking WhatsApp gateway…</span>
                             </div>
                             <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
                                 <button type="button" onclick="refreshWhatsAppQR()" class="btn-neutral" style="padding:10px; border-radius:10px; font-weight:800; font-size:0.8rem;">
@@ -5988,6 +5991,52 @@
 
         </div> <!-- End View Jobs Applied -->
 
+        <section id="view-calculator" class="view-section">
+            <div class="card calculator-card">
+                <h2 data-i18n="calculator-title">Calculator</h2>
+                <form id="calculator-item-form" class="calculator-form" onsubmit="saveCalculatorItem(event)">
+                    <label><span data-i18n="calculator-item">Item</span>
+                        <input name="itemName" maxlength="100" required data-i18n="[placeholder]calculator-item-example" placeholder="Pepsi"></label>
+                    <label><span data-i18n="calculator-unit">Unit / pack size</span>
+                        <input name="unit" maxlength="60" required data-i18n="[placeholder]calculator-unit-example" placeholder="1 piece or 500 g"></label>
+                    <label><span data-i18n="calculator-price">Price per unit (SAR)</span>
+                        <input name="price" inputmode="decimal" dir="ltr" maxlength="12" required placeholder="0.00"></label>
+                    <div class="calculator-actions">
+                        <button type="submit" class="btn-primary" data-i18n="calculator-save">Save item</button>
+                        <button type="button" class="btn-neutral" id="calculator-cancel-edit" hidden onclick="resetCalculatorForm()" data-i18n="calculator-cancel">Cancel</button>
+                    </div>
+                </form>
+                <p id="calculator-status" class="calculator-status" role="status"></p>
+            </div>
+            <div class="card calculator-card">
+                <div class="calculator-header">
+                    <h3 data-i18n="calculator-order">Supplier order</h3>
+                    <button type="button" class="btn-neutral" onclick="clearCalculatorQuantities()" data-i18n="calculator-clear">Clear quantities</button>
+                </div>
+                <p id="calculator-empty" class="calculator-empty"></p>
+                <div id="calculator-items" class="calculator-items"></div>
+                <div class="calculator-footer">
+                    <div><span data-i18n="calculator-total">Total cost</span>
+                        <output id="calculator-total" dir="auto" aria-live="polite"></output></div>
+                    <button type="button" class="btn-primary" id="calculator-copy" onclick="copyCalculatorOrder()" data-i18n="calculator-copy">Copy order for supplier</button>
+                </div>
+                <p id="calculator-copy-status" class="calculator-status" role="status"></p>
+                <textarea id="calculator-copy-text" rows="4" hidden readonly></textarea>
+            </div>
+            <template id="calculator-item-row">
+                <div class="calculator-row">
+                    <div class="calculator-item-name"><strong data-item-name dir="auto"></strong><small data-item-unit dir="auto"></small></div>
+                    <div><small data-field-price></small><strong data-item-price dir="auto"></strong></div>
+                    <label><small data-field-quantity></small><input data-item-quantity type="text" inputmode="decimal" dir="ltr" maxlength="12" placeholder="0"></label>
+                    <div><small data-field-total></small><strong data-item-total dir="auto"></strong></div>
+                    <div class="calculator-actions">
+                        <button type="button" class="btn-neutral" data-item-edit></button>
+                        <button type="button" class="btn-outline-danger" data-item-delete></button>
+                    </div>
+                </div>
+            </template>
+        </section>
+
         <!-- Locked Department Overlay (shown when a worker taps a restricted tab) -->
         <div id="view-locked" class="view-section">
             <div style="text-align:center; max-width:480px; margin:0 auto; padding:20px;">
@@ -7230,6 +7279,10 @@
             <button class="mob-dept-item mob-sheet-tab" id="mob-tab-jobs-applied" data-tab="jobs-applied"
                 onclick="switchTab('jobs-applied'); closeMobDeptMenu()">
                 <span class="mob-dept-icon">💼</span><span data-i18n="tab-jobs-applied">Jobs Applied</span>
+            </button>
+            <button class="mob-dept-item mob-sheet-tab tab-locked" id="mob-tab-calculator" data-tab="calculator"
+                onclick="switchTab('calculator'); closeMobDeptMenu()">
+                <span class="mob-dept-icon">🧮</span><span data-i18n="calculator-title">Calculator</span>
             </button>
         </div>
     </div>
@@ -9324,8 +9377,8 @@
     </div>
 
     <!-- APPLICATION JAVASCRIPT BUNDLE & TRANSLATIONS -->
-    <script src="translations.js?v=364"></script>
-    <script src="app.js?v=364"></script>
+    <script src="translations.js?v=365"></script>
+    <script src="app.js?v=365"></script>
 </body>
 
 </html>

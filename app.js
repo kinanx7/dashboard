@@ -1727,6 +1727,7 @@ function selectCompany(companyId) {
         }
     }
 
+    if (currentCompany !== companyId && typeof stopCalculatorCatalog === 'function') stopCalculatorCatalog();
     currentCompany = companyId;
     localStorage.setItem('selected_company', companyId);
 
@@ -2475,6 +2476,8 @@ function handleAuthSubmit() {
 
 function logout() {
     hideUnassignedOverlay();
+    if (typeof stopCalculatorCatalog === 'function') stopCalculatorCatalog(true);
+    if (typeof stopWhatsAppQRRefresh === 'function') stopWhatsAppQRRefresh();
     localStorage.removeItem('selected_company');
     if (typeof currentCustomerSession !== 'undefined' && currentCustomerSession) {
         logoutCustomerSession();
@@ -2637,6 +2640,7 @@ function markLockedTabs() {
         tracking: isAdmin,
         salla: isAdmin || document.body.classList.contains('perm-salla'),
         nfc: isAdmin,
+        calculator: isAdmin,
         'jobs-applied': isAdmin || document.body.classList.contains('perm-jobs-applied')
     };
 
@@ -3424,6 +3428,8 @@ function saveData() {
         ensureArraysExist(appData[currentCompany]);
     }
     const dataToSave = Object.assign({}, appData[currentCompany]);
+    // Catalog items are written individually so an older company snapshot cannot overwrite them.
+    delete dataToSave.calculatorItems;
     // Ensure admins is always an object map, never an array
     if (Array.isArray(dataToSave.admins)) {
         const adminMap = {};
@@ -3944,7 +3950,7 @@ function switchTab(tab) {
         }
     }
 
-    const allTabs = ['ops', 'ranks', 'attendance', 'tasks', 'warehouse', 'drivers', 'finance', 'summary', 'adverts', 'notes', 'activity', 'managing', 'costs', 'reminders', 'market', 'prepare', 'ai-assistant', 'vault', 'messaging', 'learning', 'contracts', 'tracking', 'salla', 'nfc', 'jobs-applied'];
+    const allTabs = ['ops', 'ranks', 'attendance', 'tasks', 'warehouse', 'drivers', 'finance', 'summary', 'adverts', 'notes', 'activity', 'managing', 'costs', 'reminders', 'market', 'prepare', 'ai-assistant', 'vault', 'messaging', 'learning', 'contracts', 'tracking', 'salla', 'nfc', 'jobs-applied', 'calculator'];
 
     allTabs.forEach(t => {
         const btn = document.getElementById(`tab-${t}`);
@@ -3976,9 +3982,12 @@ function switchTab(tab) {
     if (tab === 'vault' && typeof renderVaultNotes === 'function') {
         renderVaultNotes();
     }
-    if (tab === 'messaging' && typeof renderMessagingSection === 'function') {
+    if (tab === 'messaging' && !isLocked && typeof renderMessagingSection === 'function') {
         renderMessagingSection();
+    } else if (typeof stopWhatsAppQRRefresh === 'function') {
+        stopWhatsAppQRRefresh();
     }
+    if ((tab !== 'calculator' || isLocked) && typeof stopCalculatorCatalog === 'function') stopCalculatorCatalog();
     if (tab === 'learning' && typeof renderLearningProgram === 'function') {
         renderLearningProgram();
     }
@@ -4045,6 +4054,7 @@ function switchTab(tab) {
         tracking: { icon: '📍', label: 'Live Radar' },
         salla: { icon: '🛍️', label: 'Salla' },
         nfc: { icon: '💳', label: 'NFC VICard' },
+        calculator: { icon: '🧮', label: 'Calculator' },
         'jobs-applied': { icon: '💼', label: 'Jobs Applied' }
     };
     const meta = tabMeta[tab] || { icon: '⚙️', label: tab };
@@ -4058,7 +4068,7 @@ function switchTab(tab) {
         attendance: 'tab-attendance', reminders: 'tab-reminders', market: 'tab-market', prepare: 'tab-prepare',
         'ai-assistant': 'tab-ai-assistant', vault: 'tab-vault', messaging: 'tab-messaging',
         learning: 'tab-learning', contracts: 'tab-contracts', tracking: 'tab-tracking', salla: 'tab-salla', nfc: 'tab-nfc',
-        'jobs-applied': 'tab-jobs-applied'
+        'jobs-applied': 'tab-jobs-applied', calculator: 'tab-calculator'
     };
     const tabKey = tabI18nKeys[tab];
     const localizedLabel = (tabKey && typeof t === 'function') ? t(tabKey) : meta.label;
@@ -4454,6 +4464,7 @@ function renderAll() {
     else if (currentTab === 'tracking') { if (typeof renderTrackingSection === 'function') renderTrackingSection(); }
     else if (currentTab === 'salla') { if (typeof renderSallaSection === 'function') renderSallaSection(); }
     else if (currentTab === 'nfc') { if (typeof renderNfcSection === 'function') renderNfcSection(); }
+    else if (currentTab === 'calculator' && typeof renderCalculator === 'function') renderCalculator();
     else if (currentTab === 'jobs-applied') {
         const hasAccess = document.body.classList.contains('role-admin') || document.body.classList.contains('perm-jobs-applied');
         if (hasAccess && typeof renderJobsAppliedSection === 'function') renderJobsAppliedSection();
@@ -30651,47 +30662,93 @@ function saveAllMessagingSettings() {
 }
 window.saveAllMessagingSettings = saveAllMessagingSettings;
 
-function refreshWhatsAppQR() {
+let whatsAppQrTimer;
+let whatsAppQrRequest;
+
+function getWhatsAppGatewayUrl() {
+    return (document.getElementById('wa-server-url')?.value.trim() || 'https://burgeroov-notify.onrender.com').replace(/\/+$/, '');
+}
+
+function showWhatsAppQrState(status, qr = null, errorCode = null) {
     const qrImg = document.getElementById('wa-qr-img');
     const statusText = document.getElementById('wa-connection-text');
-    const serverUrlInput = document.getElementById('wa-server-url');
-
-    const baseUrl = (serverUrlInput ? serverUrlInput.value.trim() : '') || 'https://burgeroov-notify.onrender.com';
-    const isAr = (typeof currentAppLang !== 'undefined' && currentAppLang === 'ar');
+    const placeholder = document.getElementById('wa-qr-placeholder');
+    const instructions = document.getElementById('wa-qr-instructions');
+    const message = t(`wa-state-${status}`) + (Number.isInteger(errorCode) ? ` (${errorCode})` : '');
 
     if (qrImg) {
-        qrImg.src = `${baseUrl}/wa/qr?t=${Date.now()}`;
+        if (qr && qrImg.getAttribute('src') !== qr) qrImg.src = qr;
+        if (!qr) qrImg.removeAttribute('src');
+        qrImg.hidden = !qr;
     }
+    if (instructions) instructions.hidden = !qr;
+    if (placeholder) {
+        placeholder.hidden = Boolean(qr);
+        placeholder.textContent = status === 'connected' ? '✓' : '· · ·';
+    }
+    if (statusText) {
+        statusText.textContent = message;
+        statusText.dataset.state = status;
+    }
+}
 
-    // Check status via JSON
-    fetch(`${baseUrl}/wa/status`)
-        .then(res => res.json())
-        .then(data => {
-            if (statusText) {
-                if (data.connected) {
-                    statusText.textContent = isAr ? `🟢 متصل: ${data.user || ''}` : `🟢 Connected: ${data.user || ''}`;
-                    statusText.style.color = '#10b981';
-                } else if (data.qrAvailable) {
-                    statusText.textContent = isAr ? '🟡 رمز QR جاهز للمسح' : '🟡 QR Code Ready to Scan';
-                    statusText.style.color = '#f59e0b';
-                } else {
-                    statusText.textContent = isAr ? '⏳ جاري بدء خادم الواتساب...' : '⏳ Starting WhatsApp Engine...';
-                    statusText.style.color = '#6366f1';
-                }
-            }
-        })
-        .catch(err => {
-            if (statusText) {
-                statusText.textContent = isAr ? '🔴 الخادم قيد التشغيل (أعد المحاولة)' : '🔴 Server Starting (Retry)';
-                statusText.style.color = '#ef4444';
-            }
-        });
+function stopWhatsAppQRRefresh() {
+    clearTimeout(whatsAppQrTimer);
+    whatsAppQrRequest?.abort();
+    whatsAppQrRequest = null;
+}
+
+async function refreshWhatsAppQR(showChecking = true) {
+    stopWhatsAppQRRefresh();
+    const view = document.getElementById('view-messaging');
+    if (!view?.classList.contains('active-view')) return;
+
+    const baseUrl = getWhatsAppGatewayUrl();
+    const companyId = currentCompany;
+    const request = new AbortController();
+    whatsAppQrRequest = request;
+    const timeout = setTimeout(() => request.abort(), 18000);
+    const isCurrent = () => whatsAppQrRequest === request && currentCompany === companyId && view.classList.contains('active-view');
+    const options = { cache: 'no-store', signal: request.signal };
+    let retryAfter = 4000;
+    const qrImg = document.getElementById('wa-qr-img');
+    if (showChecking || qrImg?.dataset.gateway !== baseUrl) showWhatsAppQrState('checking');
+    if (qrImg) qrImg.dataset.gateway = baseUrl;
+
+    try {
+        const response = await fetch(`${baseUrl}/wa/status`, options);
+        if (!response.ok) throw new Error(`Gateway HTTP ${response.status}`);
+        const data = await response.json();
+        if (!isCurrent() || getWhatsAppGatewayUrl() !== baseUrl) return;
+
+        if (data.connected) {
+            showWhatsAppQrState('connected');
+            retryAfter = 15000;
+        } else if (data.qrAvailable) {
+            const qrResponse = await fetch(`${baseUrl}/wa/qr?format=json`, options);
+            const payload = qrResponse.ok ? await qrResponse.json() : {};
+            if (!isCurrent() || getWhatsAppGatewayUrl() !== baseUrl) return;
+            const qr = typeof payload.qr === 'string' && payload.qr.startsWith('data:image/png;base64,') ? payload.qr : null;
+            showWhatsAppQrState(qr ? 'qr-ready' : 'waiting', qr);
+        } else {
+            const states = { disconnected: 'retrying', reconnecting: 'retrying', error: 'error' };
+            showWhatsAppQrState(states[data.status] || 'waiting', null, data.lastError);
+        }
+    } catch (err) {
+        if (isCurrent() && getWhatsAppGatewayUrl() === baseUrl) showWhatsAppQrState('offline');
+        retryAfter = 8000;
+    } finally {
+        clearTimeout(timeout);
+        if (isCurrent()) {
+            whatsAppQrRequest = null;
+            whatsAppQrTimer = setTimeout(() => refreshWhatsAppQR(false), retryAfter);
+        }
+    }
 }
 window.refreshWhatsAppQR = refreshWhatsAppQR;
 
 function logoutWhatsAppSession() {
-    const serverUrlInput = document.getElementById('wa-server-url');
-    const baseUrl = (serverUrlInput ? serverUrlInput.value.trim() : '') || 'https://burgeroov-notify.onrender.com';
+    const baseUrl = getWhatsAppGatewayUrl();
     const isAr = (typeof currentAppLang !== 'undefined' && currentAppLang === 'ar');
 
     if (!confirm(isAr 
@@ -30699,12 +30756,14 @@ function logoutWhatsAppSession() {
         : 'Are you sure you want to disconnect current WhatsApp number to switch to a new phone?')) return;
 
     fetch(`${baseUrl}/wa/logout`, { method: 'POST' })
-        .then(res => res.json())
-        .then(data => {
+        .then(async res => {
+            const data = await res.json();
+            if (!res.ok || !data.success) throw new Error(data.error || `HTTP ${res.status}`);
+            document.getElementById('wa-pair-code-display')?.style.setProperty('display', 'none');
+            refreshWhatsAppQR();
             alert(isAr 
                 ? '🚪 تم تسجيل الخروج بنجاح! يتم الآن توليد كود QR جديد لربط رقم الهاتف الجديد.' 
                 : '🚪 Logged out successfully! Generating a new QR code to pair your new phone.');
-            setTimeout(() => refreshWhatsAppQR(), 2000);
         })
         .catch(err => {
             alert(isAr ? '❌ تعذر تسجيل الخروج: ' + err.message : '❌ Logout failed: ' + err.message);
@@ -30714,12 +30773,11 @@ window.logoutWhatsAppSession = logoutWhatsAppSession;
 
 function getWhatsAppPairingCode() {
     const phoneInput = document.getElementById('wa-pair-phone');
-    const serverUrlInput = document.getElementById('wa-server-url');
     const codeDisplay = document.getElementById('wa-pair-code-display');
     const codeText = document.getElementById('wa-pair-code-text');
 
     const phone = phoneInput ? phoneInput.value.trim() : '';
-    const baseUrl = (serverUrlInput ? serverUrlInput.value.trim() : '') || 'https://burgeroov-notify.onrender.com';
+    const baseUrl = getWhatsAppGatewayUrl();
     const isAr = (typeof currentAppLang !== 'undefined' && currentAppLang === 'ar');
 
     if (!phone || phone.length < 8) {
@@ -46451,5 +46509,251 @@ if (typeof window !== 'undefined') {
         window.addEventListener('DOMContentLoaded', checkUrlForPublicJobApplication);
     } else {
         checkUrlForPublicJobApplication();
+    }
+}
+
+let calculatorCatalog = null;
+const calculatorDrafts = new Map();
+
+function parseCalculatorDecimal(value, places, max) {
+    const normalized = value.trim()
+        .replace(/[٠-٩۰-۹]/g, digit => String(digit.charCodeAt(0) & 15))
+        .replace(/[٫,]/g, '.');
+    if (normalized === '') return null;
+    if (!new RegExp(`^(?:\\d+(?:\\.\\d{0,${places}})?|\\.\\d{1,${places}})$`).test(normalized)) return NaN;
+    const [whole, fraction = ''] = normalized.split('.');
+    const scaled = Number(whole || '0') * 10 ** places + Number(fraction.padEnd(places, '0'));
+    return scaled <= max ? scaled : NaN;
+}
+
+function calculatorCurrency(halalas) {
+    return new Intl.NumberFormat(currentAppLang, { style: 'currency', currency: 'SAR' }).format(halalas / 100);
+}
+
+function stopCalculatorCatalog(clearDrafts = false) {
+    if (calculatorCatalog) calculatorCatalog.ref.off('value', calculatorCatalog.listener);
+    calculatorCatalog = null;
+    if (clearDrafts) calculatorDrafts.clear();
+}
+
+function renderCalculator() {
+    if (!document.body.classList.contains('role-admin') || !document.getElementById('view-calculator')?.classList.contains('active-view')) {
+        stopCalculatorCatalog();
+        return;
+    }
+    if (calculatorCatalog?.companyId === currentCompany) {
+        if (calculatorCatalog.lang !== currentAppLang) {
+            calculatorCatalog.lang = currentAppLang;
+            renderCalculatorRows();
+        }
+        return;
+    }
+
+    stopCalculatorCatalog();
+    const ref = db.ref(`companies/${currentCompany}/calculatorItems`);
+    const quantities = calculatorDrafts.get(currentCompany) || new Map();
+    calculatorDrafts.set(currentCompany, quantities);
+    const catalog = { companyId: currentCompany, lang: currentAppLang, ref, quantities, items: {}, ready: false };
+    calculatorCatalog = catalog;
+    catalog.listener = snapshot => {
+        if (calculatorCatalog !== catalog) return;
+        catalog.items = snapshot.val() || {};
+        catalog.ready = true;
+        renderCalculatorRows();
+    };
+
+    resetCalculatorForm();
+    document.getElementById('calculator-copy-text').hidden = true;
+    document.getElementById('calculator-copy-status').textContent = '';
+    renderCalculatorRows();
+    ref.on('value', catalog.listener, () => {
+        if (calculatorCatalog !== catalog) return;
+        catalog.ready = false;
+        catalog.loadFailed = true;
+        catalog.items = {};
+        renderCalculatorRows();
+    });
+}
+
+function renderCalculatorRows() {
+    const catalog = calculatorCatalog;
+    const list = document.getElementById('calculator-items');
+    const empty = document.getElementById('calculator-empty');
+    const template = document.getElementById('calculator-item-row');
+    document.querySelector('#calculator-item-form button[type="submit"]').disabled = !catalog.ready || Boolean(catalog.saving);
+    const rows = document.createDocumentFragment();
+
+    for (const [id, item] of Object.entries(catalog.items)) {
+        if (!item || typeof item.name !== 'string' || typeof item.unit !== 'string' || !Number.isSafeInteger(item.priceHalalas) || item.priceHalalas < 0 || item.priceHalalas > 99999999) continue;
+        const row = template.content.firstElementChild.cloneNode(true);
+        row.dataset.itemId = id;
+        row.querySelector('[data-item-name]').textContent = item.name;
+        row.querySelector('[data-item-unit]').textContent = item.unit;
+        row.querySelector('[data-field-price]').textContent = t('calculator-unit-price');
+        row.querySelector('[data-item-price]').textContent = calculatorCurrency(item.priceHalalas);
+        row.querySelector('[data-field-quantity]').textContent = t('calculator-quantity');
+        row.querySelector('[data-field-total]').textContent = t('calculator-line-total');
+
+        const quantity = row.querySelector('[data-item-quantity]');
+        quantity.value = catalog.quantities.get(id) || '';
+        quantity.setAttribute('aria-label', `${t('calculator-quantity')} · ${item.name}`);
+        quantity.addEventListener('input', () => {
+            catalog.quantities.set(id, quantity.value);
+            updateCalculatorTotal();
+        });
+
+        const edit = row.querySelector('[data-item-edit]');
+        edit.textContent = t('calculator-edit');
+        edit.addEventListener('click', () => editCalculatorItem(id));
+        const remove = row.querySelector('[data-item-delete]');
+        remove.textContent = t('btn-remove');
+        remove.addEventListener('click', () => deleteCalculatorItem(id));
+        rows.appendChild(row);
+    }
+
+    empty.hidden = rows.childElementCount > 0;
+    empty.textContent = t(catalog.ready ? 'calculator-empty' : catalog.loadFailed ? 'calculator-load-error' : 'calculator-loading');
+    list.replaceChildren(rows);
+    updateCalculatorTotal();
+}
+
+function updateCalculatorTotal() {
+    const catalog = calculatorCatalog;
+    const order = [];
+    let total = 0;
+    let valid = true;
+    document.querySelectorAll('#calculator-items [data-item-id]').forEach(row => {
+        const id = row.dataset.itemId;
+        const item = catalog.items[id];
+        const quantity = row.querySelector('[data-item-quantity]');
+        const amount = parseCalculatorDecimal(quantity.value, 3, 99999999);
+        const invalid = Number.isNaN(amount);
+        quantity.setCustomValidity(invalid ? t('calculator-invalid-quantity') : '');
+        quantity.setAttribute('aria-invalid', String(invalid));
+        const lineTotal = Math.round(item.priceHalalas * (amount || 0) / 1000);
+        row.querySelector('[data-item-total]').textContent = invalid ? '—' : calculatorCurrency(lineTotal);
+
+        valid = valid && !invalid;
+        total += lineTotal;
+        if (amount > 0) order.push({ item, amount, lineTotal });
+    });
+    document.getElementById('calculator-total').textContent = valid ? calculatorCurrency(total) : '—';
+    document.getElementById('calculator-copy').disabled = !valid || order.length === 0;
+    document.getElementById('calculator-copy-text').hidden = true;
+    document.getElementById('calculator-copy-status').textContent = '';
+    return { valid, total, order };
+}
+
+function resetCalculatorForm() {
+    const form = document.getElementById('calculator-item-form');
+    form.reset();
+    delete form.dataset.itemId;
+    document.getElementById('calculator-cancel-edit').hidden = true;
+    document.getElementById('calculator-status').textContent = '';
+}
+
+function editCalculatorItem(id) {
+    if (calculatorCatalog.saving) return;
+    const item = calculatorCatalog.items[id];
+    const form = document.getElementById('calculator-item-form');
+    resetCalculatorForm();
+    form.dataset.itemId = id;
+    form.elements.itemName.value = item.name;
+    form.elements.unit.value = item.unit;
+    form.elements.price.value = (item.priceHalalas / 100).toFixed(2);
+    document.getElementById('calculator-cancel-edit').hidden = false;
+    form.elements.itemName.focus();
+}
+
+async function saveCalculatorItem(event) {
+    event.preventDefault();
+    const catalog = calculatorCatalog;
+    if (!catalog?.ready || catalog.saving || catalog.companyId !== currentCompany || !document.body.classList.contains('role-admin')) return;
+    const form = event.currentTarget;
+    const status = document.getElementById('calculator-status');
+    const name = form.elements.itemName.value.trim();
+    const unit = form.elements.unit.value.trim();
+    const priceHalalas = parseCalculatorDecimal(form.elements.price.value, 2, 99999999);
+    if (!name || !unit || !Number.isFinite(priceHalalas)) {
+        status.textContent = t('calculator-invalid-item');
+        return;
+    }
+
+    const id = form.dataset.itemId;
+    if (id && !catalog.items[id]) {
+        resetCalculatorForm();
+        status.textContent = t('calculator-unavailable-item');
+        return;
+    }
+    const ref = id ? catalog.ref.child(id) : catalog.ref.push();
+    const submit = form.querySelector('button[type="submit"]');
+    catalog.saving = true;
+    submit.disabled = true;
+    try {
+        if (id) {
+            const result = await ref.transaction(existing => existing ? { name, unit, priceHalalas } : undefined);
+            if (!result.committed) {
+                if (calculatorCatalog === catalog) {
+                    resetCalculatorForm();
+                    status.textContent = t('calculator-unavailable-item');
+                }
+                return;
+            }
+        } else {
+            await ref.set({ name, unit, priceHalalas });
+        }
+        if (calculatorCatalog === catalog) {
+            resetCalculatorForm();
+            status.textContent = t('calculator-saved');
+        }
+    } catch (err) {
+        if (calculatorCatalog === catalog) status.textContent = t('calculator-save-error');
+    } finally {
+        catalog.saving = false;
+        if (calculatorCatalog === catalog) submit.disabled = !catalog.ready;
+    }
+}
+
+async function deleteCalculatorItem(id) {
+    const catalog = calculatorCatalog;
+    if (!catalog?.ready || catalog.saving || catalog.companyId !== currentCompany || !document.body.classList.contains('role-admin')) return;
+    const item = catalog.items[id];
+    if (!item || !confirm(`${t('calculator-confirm-delete')} ${item.name}?`)) return;
+    try {
+        await catalog.ref.child(id).remove();
+        catalog.quantities.delete(id);
+        if (calculatorCatalog === catalog && document.getElementById('calculator-item-form').dataset.itemId === id) resetCalculatorForm();
+    } catch (err) {
+        if (calculatorCatalog === catalog) document.getElementById('calculator-status').textContent = t('calculator-save-error');
+    }
+}
+
+function clearCalculatorQuantities() {
+    if (!calculatorCatalog) return;
+    calculatorCatalog.quantities.clear();
+    document.querySelectorAll('#calculator-items [data-item-quantity]').forEach(input => { input.value = ''; });
+    updateCalculatorTotal();
+}
+
+async function copyCalculatorOrder() {
+    const catalog = calculatorCatalog;
+    if (!catalog) return;
+    const { valid, total, order } = updateCalculatorTotal();
+    if (!valid || !order.length) return;
+    const quantity = new Intl.NumberFormat(currentAppLang, { maximumFractionDigits: 3 });
+    const lines = order.map(({ item, amount, lineTotal }) => `${item.name} (${item.unit}) × ${quantity.format(amount / 1000)} = ${calculatorCurrency(lineTotal)}`);
+    const text = `${lines.join('\n')}\n${t('calculator-total')} ${calculatorCurrency(total)}`;
+    const status = document.getElementById('calculator-copy-status');
+    try {
+        await navigator.clipboard.writeText(text);
+        if (calculatorCatalog === catalog) status.textContent = t('calculator-copied');
+    } catch (err) {
+        if (calculatorCatalog !== catalog) return;
+        const copyField = document.getElementById('calculator-copy-text');
+        copyField.value = text;
+        copyField.hidden = false;
+        copyField.focus();
+        copyField.select();
+        status.textContent = t('calculator-copy-manual');
     }
 }

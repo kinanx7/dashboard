@@ -13,11 +13,8 @@
 
 const admin   = require('firebase-admin');
 const express = require('express');
-const { makeWASocket, useMultiFileAuthState, DisconnectReason, BufferJSON, initAuthCreds, proto } = require('@whiskeysockets/baileys');
 const QRCode = require('qrcode');
 const pino = require('pino');
-const fs = require('fs');
-const path = require('path');
 
 // ─── Init Firebase Admin ───────────────────────────────────────────────────
 admin.initializeApp({
@@ -83,27 +80,24 @@ app.get('/', (_req, res) => res.send('Burgeroov Notification & WhatsApp Gateway 
 let waSocket = null;
 let waQrDataUrl = null;
 let waConnectionState = { connected: false, user: null, status: 'initializing' };
+let waRetryTimer;
+let waStarting = false;
+let waResetting = false;
+let waRetryDelay = 3000;
+let waVersionCache = { checkedAt: 0, version: undefined };
+let waPendingCredsSave = Promise.resolve();
 
 // Helper functions to sanitize/unsanitize Firebase RTDB keys (Firebase disallows . # $ / [ ])
 const encodeKey = (str) => String(str || '').replace(/\./g, '%2E').replace(/#/g, '%23').replace(/\$/g, '%24').replace(/\//g, '%2F').replace(/\[/g, '%5B').replace(/\]/g, '%5D');
 const decodeKey = (str) => String(str || '').replace(/%2E/g, '.').replace(/%23/g, '#').replace(/%24/g, '$').replace(/%2F/g, '/').replace(/%5B/g, '[').replace(/%5D/g, ']');
 
 // Firebase RTDB Auth State for WhatsApp (Persistent across Render restarts & redeploys)
-const useFirebaseAuthState = async (dbRef) => {
-    let creds;
-    try {
-        const credsSnap = await dbRef.child('creds').once('value');
-        const credsVal = credsSnap.val();
-        if (credsVal) {
-            const rawStr = typeof credsVal === 'string' ? credsVal : JSON.stringify(credsVal);
-            creds = JSON.parse(rawStr, BufferJSON.reviver);
-        } else {
-            creds = initAuthCreds();
-        }
-    } catch (e) {
-        console.warn('[Firebase Auth State] Failed to load creds from Firebase, initializing fresh:', e.message);
-        creds = initAuthCreds();
-    }
+const useFirebaseAuthState = async (dbRef, { BufferJSON, initAuthCreds, proto }) => {
+    const credsSnap = await dbRef.child('creds').once('value');
+    const credsVal = credsSnap.val();
+    const creds = credsVal
+        ? JSON.parse(typeof credsVal === 'string' ? credsVal : JSON.stringify(credsVal), BufferJSON.reviver)
+        : initAuthCreds();
 
     return {
         state: {
@@ -171,55 +165,102 @@ const useFirebaseAuthState = async (dbRef) => {
     };
 };
 
-async function initWhatsAppEngine() {
-    console.log('[WhatsApp Engine] Initializing self-hosted WhatsApp Web Gateway with Firebase Auth Persistence...');
-    try {
-        const authRef = db.ref('whatsapp_auth_baileys');
-        const { state, saveCreds } = await useFirebaseAuthState(authRef);
+function scheduleWhatsAppReconnect(delay = waRetryDelay) {
+    clearTimeout(waRetryTimer);
+    waRetryTimer = setTimeout(initWhatsAppEngine, delay);
+    waRetryDelay = Math.min(waRetryDelay * 2, 60000);
+}
 
-        waSocket = makeWASocket({
+async function initWhatsAppEngine() {
+    if (waSocket || waStarting || waResetting) return;
+    waStarting = true;
+    clearTimeout(waRetryTimer);
+    const lastError = waConnectionState.lastError;
+    waConnectionState = { connected: false, user: null, status: lastError ? 'reconnecting' : 'connecting', lastError };
+    try {
+        const baileys = await import('@whiskeysockets/baileys');
+        const { makeWASocket, DisconnectReason, Browsers, fetchLatestWaWebVersion } = baileys;
+        const authRef = db.ref('whatsapp_auth_baileys');
+        const { state, saveCreds } = await useFirebaseAuthState(authRef, baileys);
+        if (waResetting) return;
+
+        const versionTtl = waVersionCache.version ? 15 * 60 * 1000 : 60000;
+        if (Date.now() - waVersionCache.checkedAt >= versionTtl) {
+            const result = await fetchLatestWaWebVersion({ timeout: 6000 });
+            waVersionCache = { checkedAt: Date.now(), version: result.isLatest ? result.version : waVersionCache.version };
+        }
+        if (waResetting) return;
+
+        const socket = makeWASocket({
             auth: state,
+            ...(waVersionCache.version && { version: waVersionCache.version }),
             logger: pino({ level: 'silent' }),
-            printQRInTerminal: false,
-            browser: ['Mac OS', 'Chrome', '121.0.6167.85']
+            browser: Browsers.macOS('Chrome')
+        });
+        waSocket = socket;
+        let qrRevision = 0;
+        socket.ev.on('creds.update', () => {
+            if (waSocket !== socket) return;
+            waPendingCredsSave = waPendingCredsSave.then(() => waSocket === socket && saveCreds());
         });
 
-        waSocket.ev.on('creds.update', saveCreds);
-
-        waSocket.ev.on('connection.update', async (update) => {
+        socket.ev.on('connection.update', async (update) => {
+            if (waSocket !== socket) return;
             const { connection, lastDisconnect, qr } = update;
 
+            if (connection === 'open') {
+                waQrDataUrl = null;
+                waRetryDelay = 3000;
+                waConnectionState = { connected: true, user: socket.user?.id || null, status: 'connected' };
+                return;
+            }
+
+            if (connection === 'close') {
+                const reason = lastDisconnect?.error?.output?.statusCode;
+                qrRevision++;
+                waQrDataUrl = null;
+                console.warn('[WhatsApp Engine] Connection closed:', reason ?? 'unknown');
+                const loggedOut = reason === DisconnectReason.loggedOut;
+                waConnectionState = { connected: false, user: null, status: 'reconnecting', lastError: reason ?? 'closed' };
+                await waPendingCredsSave;
+                if (waSocket !== socket) return;
+                if (loggedOut) {
+                    try {
+                        await authRef.remove();
+                    } catch (err) {
+                        console.error('[WhatsApp Engine] Failed to clear revoked credentials:', err.message);
+                    }
+                }
+                if (waSocket !== socket) return;
+                waSocket = null;
+                if (reason === 405 && Date.now() - waVersionCache.checkedAt > 60000) {
+                    waVersionCache.checkedAt = 0;
+                }
+                scheduleWhatsAppReconnect(reason === DisconnectReason.restartRequired ? 500 : waRetryDelay);
+                return;
+            }
+
             if (qr) {
-                console.log('[WhatsApp Engine] New Pairing QR Code generated!');
+                const revision = ++qrRevision;
                 try {
-                    waQrDataUrl = await QRCode.toDataURL(qr);
+                    const dataUrl = await QRCode.toDataURL(qr, { width: 320 });
+                    if (waSocket !== socket || revision !== qrRevision || waConnectionState.connected) return;
+                    waQrDataUrl = dataUrl;
+                    waRetryDelay = 3000;
                     waConnectionState = { connected: false, user: null, status: 'qr_ready' };
                 } catch (err) {
                     console.error('[WhatsApp Engine] Failed to generate QR data URL:', err.message);
                 }
             }
-
-            if (connection === 'open') {
-                console.log('[WhatsApp Engine] ✅ WhatsApp Connection ACTIVE & LINKED (Persisted in Firebase)!');
-                waQrDataUrl = null;
-                const userJid = waSocket.user ? waSocket.user.id : 'WhatsApp User';
-                waConnectionState = { connected: true, user: userJid, status: 'connected' };
-            }
-
-            if (connection === 'close') {
-                const shouldReconnect = (lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut);
-                console.log('[WhatsApp Engine] Connection closed. Reconnecting:', shouldReconnect);
-                waConnectionState = { connected: false, user: null, status: 'disconnected' };
-                if (shouldReconnect) {
-                    setTimeout(() => initWhatsAppEngine(), 3000);
-                } else {
-                    console.log('[WhatsApp Engine] Logged out from WhatsApp. Wiping Firebase auth state...');
-                    try { await authRef.remove(); } catch(e){}
-                }
-            }
         });
     } catch (err) {
         console.error('[WhatsApp Engine] Initialization error:', err.message);
+        if (!waResetting) {
+            waConnectionState = { connected: false, user: null, status: 'error', lastError: 'startup' };
+            scheduleWhatsAppReconnect();
+        }
+    } finally {
+        waStarting = false;
     }
 }
 
@@ -241,17 +282,16 @@ app.post('/wa/pair-code', async (req, res) => {
         if (waConnectionState.connected) {
             return res.json({ connected: true, message: 'WhatsApp is already connected & linked!' });
         }
-        if (!waSocket) {
-            return res.status(531).json({ error: 'WhatsApp engine is initializing. Try again in 5 seconds.' });
+        if (!waSocket || waConnectionState.status !== 'qr_ready') {
+            return res.status(503).json({ error: 'WhatsApp is not ready to pair. Wait for the QR status, then try again.' });
         }
 
-        let cleanPhone = phone.replace(/[^0-9]/g, '');
-        if (cleanPhone.length < 8) {
+        const cleanPhone = String(phone).replace(/[^0-9]/g, '');
+        if (cleanPhone.length < 8 || cleanPhone.length > 15) {
             return res.status(400).json({ error: 'Invalid phone number format. Include country code (e.g. 966501234567).' });
         }
 
         const code = await waSocket.requestPairingCode(cleanPhone);
-        console.log(`[WhatsApp Pairing Code] Generated for ${cleanPhone}: ${code}`);
         return res.json({ success: true, pairingCode: code, phone: cleanPhone });
     } catch (err) {
         console.error('[WhatsApp Pairing Code Error]:', err.message);
@@ -261,13 +301,13 @@ app.post('/wa/pair-code', async (req, res) => {
 
 app.get('/wa/qr', (req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    if (req.query.format === 'json') {
+        return res.json({ qr: waQrDataUrl, status: waConnectionState.status });
+    }
     if (waConnectionState.connected) {
         return res.status(200).send('<h3 style="color:#10b981; text-align:center; font-family:sans-serif;">🟢 WhatsApp is Connected & Linked!</h3>');
     }
     if (waQrDataUrl) {
-        if (req.query.format === 'json') {
-            return res.json({ qr: waQrDataUrl });
-        }
         const imgBuffer = Buffer.from(waQrDataUrl.split(',')[1], 'base64');
         res.setHeader('Content-Type', 'image/png');
         return res.send(imgBuffer);
@@ -276,22 +316,26 @@ app.get('/wa/qr', (req, res) => {
 });
 
 app.post('/wa/logout', async (_req, res) => {
+    if (waResetting || waStarting) return res.status(503).json({ error: 'The gateway is busy. Try again in a few seconds.' });
+    waResetting = true;
+    clearTimeout(waRetryTimer);
+    const socket = waSocket;
+    waSocket = null;
+    waQrDataUrl = null;
+    waConnectionState = { connected: false, user: null, status: 'connecting' };
     try {
-        if (waSocket) {
-            try { await waSocket.logout(); } catch(e){}
+        if (socket) {
+            try { await socket.logout(); } catch (_) { socket.end(undefined); }
         }
-        try {
-            await db.ref('whatsapp_auth_baileys').remove();
-        } catch(e){}
-        const authDir = path.join(__dirname, 'auth_info_baileys');
-        if (fs.existsSync(authDir)) {
-            fs.rmSync(authDir, { recursive: true, force: true });
-        }
-        waConnectionState = { connected: false, user: null, status: 'logged_out' };
-        setTimeout(() => initWhatsAppEngine(), 2000);
+        await waPendingCredsSave;
+        await db.ref('whatsapp_auth_baileys').remove();
         return res.json({ success: true, message: 'Logged out successfully. Re-generating QR code.' });
     } catch (err) {
         return res.status(500).json({ error: err.message });
+    } finally {
+        waResetting = false;
+        waRetryDelay = 3000;
+        scheduleWhatsAppReconnect(1000);
     }
 });
 

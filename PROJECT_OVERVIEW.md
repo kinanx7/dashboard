@@ -45,7 +45,7 @@ dashboard/
 ### 🔨 Re-Bundling Command
 Whenever editing any module inside `js/`, you MUST re-build `app.js` using Node:
 ```bash
-node -e "const fs = require('fs'); const files = ['js/core.js', 'js/auth.js', 'js/adverts_notes.js', 'js/sales_costs.js', 'js/warehouse.js', 'js/tasks.js', 'js/drivers.js', 'js/ops.js', 'js/finance.js', 'js/market.js', 'js/prepare.js', 'js/contracts.js', 'js/tracking.js', 'js/learning.js', 'js/salla.js', 'js/nfc.js']; const bundle = files.map(f => fs.readFileSync(f, 'utf8')).join('\n\n'); fs.writeFileSync('app.js', bundle); console.log('Successfully bundled app.js (' + bundle.length + ' bytes)');"
+node -e "const fs = require('fs'); const files = ['core', 'auth', 'adverts_notes', 'sales_costs', 'warehouse', 'tasks', 'drivers', 'ops', 'finance', 'market', 'prepare', 'digest', 'contracts', 'tracking', 'learning', 'salla', 'nfc', 'jobs_applied', 'calculator']; const bundle = files.map(name => fs.readFileSync('js/' + name + '.js', 'utf8').trimEnd()).join('\n\n') + '\n'; fs.writeFileSync('app.js', bundle);"
 ```
 
 ---
@@ -74,6 +74,7 @@ Navigation is controlled by `switchTab(tabName)` which activates the correspondi
 18. **📁 Informations (`view-vault`)**: Document & license storage vault with custom folder organization.
 19. **🤖 AI Assistant (`view-ai-assistant`)**: Integrated Gemini AI assistant for natural language system queries.
 20. **🎓 Learning Program (`view-learning`)**: Interactive video training portal with YouTube embeds for onboarding new workers across all departments.
+21. **🧮 Calculator (`view-calculator`)** — Managers save supplier items and price per unit under `companies/{companyId}/calculatorItems`. The order quantities stay in the current browser session and produce an instant SAR total and a copyable supplier list.
 
 ---
 
